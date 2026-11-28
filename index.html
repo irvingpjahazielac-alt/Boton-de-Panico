@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#b3261e">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<title>Monitor de alarmas</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#f2f4f7;--card:#fff;--ink:#1d2330;--mut:#5d6675;--line:#d5dae2;--red:#b3261e;--ok:#1f7a4d}
+@media(prefers-color-scheme:dark){:root{--bg:#12151b;--card:#1b2029;--ink:#eef1f6;--mut:#9aa4b5;--line:#2c3340;--red:#d9453b;--ok:#4cc38a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 'Atkinson Hyperlegible',system-ui,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+header{display:flex;justify-content:space-between;align-items:center;padding:14px 16px}
+h1{font-size:20px;margin:0}
+#estado{font-size:14px;color:var(--mut)}
+#estado::before{content:"";display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--mut);margin-right:6px}
+#estado.on::before{background:var(--ok)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;margin:0 12px 12px;padding:12px}
+.fila{display:flex;gap:8px;flex-wrap:wrap}
+input{flex:1;min-width:0;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:inherit}
+button,.btn{padding:10px 14px;border:0;border-radius:8px;background:var(--ink);color:var(--bg);font:inherit;font-weight:700;text-decoration:none;cursor:pointer}
+button.sec{background:none;color:var(--ink);border:1px solid var(--line)}
+button:focus-visible,.btn:focus-visible,input:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+#alerta{display:none;background:var(--red);color:#fff;border:0;padding:18px 16px}
+#alerta.on{display:block}
+#alerta h2{margin:0;font-size:30px;line-height:1.1}
+#alerta p{margin:6px 0 0}
+#alerta .btn,#alerta button{background:#fff;color:#7a120c;margin-top:14px}
+#mapa{height:38vh;border-radius:10px;border:1px solid var(--line);margin:0 12px 12px}
+ul{list-style:none;margin:0;padding:0}
+li{padding:10px 0;border-top:1px solid var(--line)}
+li:first-child{border-top:0}
+li small{display:block;color:var(--mut)}
+a{color:inherit}
+</style>
+</head>
+<body>
+<header><h1>Monitor de alarmas</h1><span id="estado">Desconectado</span></header>
+
+<section id="alerta" class="card" role="alert">
+  <h2 id="a-nombre"></h2>
+  <p id="a-detalle"></p>
+  <div class="fila"><a id="a-mapa" class="btn" target="_blank" rel="noopener">Abrir en Google Maps</a><button id="a-silencio">Silenciar</button></div>
+</section>
+
+<section class="card">
+  <div class="fila">
+    <input id="prefijo" aria-label="Prefijo del tema MQTT" placeholder="Prefijo del tema MQTT">
+    <button id="guardar">Guardar</button>
+  </div>
+  <div class="fila" style="margin-top:8px">
+    <button id="activar">Activar sonido y avisos</button>
+    <button id="simular" class="sec">Simular alerta</button>
+  </div>
+</section>
+
+<div id="mapa"></div>
+
+<section class="card">
+  <strong>Alertas recibidas</strong>
+  <ul id="lista"><li id="vacio"><small>Todavía no llega ninguna alerta.</small></li></ul>
+</section>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/mqtt@5/dist/mqtt.min.js"></script>
+<script>
+// Usuarios registrados: el ID del botón identifica a quién pertenece la alerta
+const USUARIOS = {
+  "BTN-001": { nombre: "Juan Pérez", contacto: "Contacto de emergencia: 722 000 0000" }
+};
+const BROKER = 'wss://broker.hivemq.com:8884/mqtt';
+const $ = id => document.getElementById(id);
+let client, ctx, sirena, wake, prefijo = guardado('prefijo') || 'tuprefijo';
+
+function guardado(k, v) {
+  try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) {}
+}
+
+const mapa = L.map('mapa').setView([19.29, -99.65], 12);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap' }).addTo(mapa);
+
+function conectar() {
+  if (client) client.end(true);
+  client = mqtt.connect(BROKER, { reconnectPeriod: 3000 });
+  client.on('connect', () => { estado(true); client.subscribe(prefijo + '/pulseras/+/alerta'); });
+  client.on('close', () => estado(false));
+  client.on('message', (t, m) => { try { alerta(JSON.parse(m.toString())); } catch (e) {} });
+}
+function estado(on) {
+  $('estado').textContent = on ? 'Conectado' : 'Desconectado';
+  $('estado').classList.toggle('on', on);
+}
+
+function alerta(d) {
+  const u = USUARIOS[d.id] || {};
+  const nombre = u.nombre || d.user || 'Usuario sin registrar';
+  const lat = Number(d.lat), lon = Number(d.lon);
+  const coords = (d.src === 'gps' || d.src === 'ultima') && isFinite(lat) && isFinite(lon);
+  const lugar = coords
+    ? (d.src === 'gps' ? 'Ubicación GPS' : 'Última posición conocida')
+    : 'Sitio: ' + (d.site || 'desconocido');
+  const hora = new Date().toLocaleTimeString();
+  const enlace = coords ? 'https://maps.google.com/?q=' + lat + ',' + lon : null;
+
+  $('a-nombre').textContent = nombre + ' pide ayuda';
+  $('a-detalle').textContent = d.id + ' · ' + lugar + ' · ' + hora + (u.contacto ? ' · ' + u.contacto : '');
+  $('a-mapa').style.display = enlace ? '' : 'none';
+  if (enlace) $('a-mapa').href = enlace;
+  $('alerta').classList.add('on');
+
+  const li = document.createElement('li');
+  li.textContent = nombre + ' (' + d.id + ')';
+  const sm = document.createElement('small');
+  sm.textContent = hora + ' · ' + lugar;
+  li.appendChild(sm);
+  $('vacio') && $('vacio').remove();
+  $('lista').prepend(li);
+
+  if (coords) {
+    const pop = document.createElement('div');
+    pop.textContent = nombre + ' · ' + hora;
+    L.marker([lat, lon]).addTo(mapa).bindPopup(pop).openPopup();
+    mapa.setView([lat, lon], 16);
+  }
+  iniciarSirena();
+  try {
+    if (document.hidden && Notification.permission === 'granted')
+      new Notification('ALERTA: ' + nombre, { body: lugar });
+  } catch (e) {}
+}
+
+function pitido() {
+  if (!ctx) return;
+  const o = ctx.createOscillator(), g = ctx.createGain();
+  o.type = 'square'; o.frequency.value = 880; g.gain.value = 0.15;
+  o.connect(g); g.connect(ctx.destination);
+  o.start(); o.stop(ctx.currentTime + 0.25);
+}
+function iniciarSirena() {
+  clearInterval(sirena); pitido(); sirena = setInterval(pitido, 600);
+  if (navigator.vibrate) navigator.vibrate([300, 150, 300]);
+}
+
+$('a-silencio').onclick = () => { clearInterval(sirena); $('alerta').classList.remove('on'); };
+$('guardar').onclick = () => {
+  prefijo = $('prefijo').value.trim() || 'tuprefijo';
+  guardado('prefijo', prefijo);
+  conectar();
+};
+$('activar').onclick = async () => {
+  ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+  if (ctx.state === 'suspended') ctx.resume();
+  try { if ('Notification' in window) Notification.requestPermission(); } catch (e) {}
+  try { wake = await navigator.wakeLock.request('screen'); } catch (e) {}  // mantiene la pantalla encendida
+  $('activar').textContent = 'Sonido y avisos activados';
+};
+$('simular').onclick = () => alerta({ id: 'BTN-001', user: 'Juan Pérez', lat: 19.2826, lon: -99.6557, src: 'gps', site: 'Edificio A' });
+
+$('prefijo').value = prefijo;
+conectar();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+</script>
+</body>
+</html>
