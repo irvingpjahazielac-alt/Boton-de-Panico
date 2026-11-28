@@ -16,15 +16,16 @@
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 'Atkinson Hyperlegible',system-ui,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
 header{display:flex;justify-content:space-between;align-items:center;padding:14px 16px}
 h1{font-size:20px;margin:0}
-#estado{font-size:14px;color:var(--mut)}
+#estado{font-size:14px;color:var(--mut);display:flex;align-items:center}
 #estado::before{content:"";display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--mut);margin-right:6px}
 #estado.on::before{background:var(--ok)}
+#estado.off::before{background:var(--red)}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;margin:0 12px 12px;padding:12px}
-.fila{display:flex;gap:8px;flex-wrap:wrap}
-input{flex:1;min-width:0;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:inherit}
-button,.btn{padding:10px 14px;border:0;border-radius:8px;background:var(--ink);color:var(--bg);font:inherit;font-weight:700;text-decoration:none;cursor:pointer}
+.fila{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:10px 14px;border:0;border-radius:8px;background:var(--ink);color:var(--bg);font:inherit;font-weight:700;text-decoration:none;cursor:pointer}
 button.sec{background:none;color:var(--ink);border:1px solid var(--line)}
-button:focus-visible,.btn:focus-visible,input:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+button.activo{background:var(--ok);color:#fff;border-color:var(--ok)}
+button:focus-visible,.btn:focus-visible{outline:3px solid var(--red);outline-offset:2px}
 #alerta{display:none;background:var(--red);color:#fff;border:0;padding:18px 16px}
 #alerta.on{display:block}
 #alerta h2{margin:0;font-size:30px;line-height:1.1}
@@ -39,21 +40,30 @@ a{color:inherit}
 </style>
 </head>
 <body>
-<header><h1>Monitor de alarmas</h1><span id="estado">Desconectado</span></header>
+<header>
+  <h1>Monitor de alarmas</h1>
+  <span id="estado">Conectando...</span>
+</header>
 
 <section id="alerta" class="card" role="alert">
   <h2 id="a-nombre"></h2>
   <p id="a-detalle"></p>
-  <div class="fila"><a id="a-mapa" class="btn" target="_blank" rel="noopener">Abrir en Google Maps</a><button id="a-silencio">Silenciar</button></div>
+  <div class="fila">
+    <a id="a-mapa" class="btn" target="_blank" rel="noopener">Abrir en Google Maps</a>
+    <button id="a-silencio">Silenciar alarma</button>
+  </div>
 </section>
 
 <section class="card">
   <div class="fila">
-    <input id="prefijo" aria-label="Prefijo del tema MQTT" placeholder="Prefijo del tema MQTT">
-    <button id="guardar">Guardar</button>
-  </div>
-  <div class="fila" style="margin-top:8px">
-    <button id="activar">Activar sonido y avisos</button>
+    <button id="activar" class="sec" aria-pressed="false" aria-label="Activar o desactivar sonido y avisos">
+      <svg id="icono-sonido" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+        <line x1="23" y1="9" x2="17" y2="15"></line>
+        <line x1="17" y1="9" x2="23" y2="15"></line>
+      </svg>
+      <span id="texto-sonido">Sonido desactivado</span>
+    </button>
     <button id="simular" class="sec">Simular alerta</button>
   </div>
 </section>
@@ -68,31 +78,76 @@ a{color:inherit}
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="https://unpkg.com/mqtt@5/dist/mqtt.min.js"></script>
 <script>
-// Usuarios registrados: el ID del botón identifica a quién pertenece la alerta
+// =========================================================================
+// CONFIGURACIÓN DE LA APLICACIÓN (Editar aquí antes de subir a GitHub)
+// =========================================================================
+
+// 1. Debe ser exactamente igual al TOPIC_PREFIX configurado en pulsera_mqtt.ino
+const TOPIC_PREFIX = 'irving_pulsera_toluca_2026';
+
+// 2. Usuarios registrados: relaciona cada ID de pulsera con su nombre y contacto
 const USUARIOS = {
   "BTN-001": { nombre: "Juan Pérez", contacto: "Contacto de emergencia: 722 000 0000" }
 };
-const BROKER = 'wss://broker.hivemq.com:8884/mqtt';
-const $ = id => document.getElementById(id);
-let client, ctx, sirena, wake, prefijo = guardado('prefijo') || 'tuprefijo';
 
-function guardado(k, v) {
-  try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) {}
-}
+// 3. Servidor MQTT seguro (WebSockets sobre TLS)
+const BROKER = 'wss://broker.hivemq.com:8884/mqtt';
+// =========================================================================
+
+const $ = id => document.getElementById(id);
+let client, ctx, sirena, wake;
+let sonidoActivo = false;
+let mqttConectado = false;
+
+const ICONO_OFF = `
+  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+  <line x1="23" y1="9" x2="17" y2="15"></line>
+  <line x1="17" y1="9" x2="23" y2="15"></line>`;
+
+const ICONO_ON = `
+  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+  <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+  <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>`;
 
 const mapa = L.map('mapa').setView([19.29, -99.65], 12);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap' }).addTo(mapa);
 
+function actualizarEstadoRed() {
+  const el = $('estado');
+  if (!navigator.onLine) {
+    el.textContent = 'Sin red (Offline)';
+    el.className = 'off';
+  } else if (mqttConectado) {
+    el.textContent = 'Conectado (Red OK)';
+    el.className = 'on';
+  } else {
+    el.textContent = 'Desconectado del servidor';
+    el.className = '';
+  }
+}
+
+window.addEventListener('online', actualizarEstadoRed);
+window.addEventListener('offline', actualizarEstadoRed);
+
 function conectar() {
   if (client) client.end(true);
   client = mqtt.connect(BROKER, { reconnectPeriod: 3000 });
-  client.on('connect', () => { estado(true); client.subscribe(prefijo + '/pulseras/+/alerta'); });
-  client.on('close', () => estado(false));
-  client.on('message', (t, m) => { try { alerta(JSON.parse(m.toString())); } catch (e) {} });
-}
-function estado(on) {
-  $('estado').textContent = on ? 'Conectado' : 'Desconectado';
-  $('estado').classList.toggle('on', on);
+  client.on('connect', () => {
+    mqttConectado = true;
+    actualizarEstadoRed();
+    client.subscribe(TOPIC_PREFIX + '/pulseras/+/alerta');
+  });
+  client.on('close', () => {
+    mqttConectado = false;
+    actualizarEstadoRed();
+  });
+  client.on('offline', () => {
+    mqttConectado = false;
+    actualizarEstadoRed();
+  });
+  client.on('message', (t, m) => {
+    try { alerta(JSON.parse(m.toString())); } catch (e) {}
+  });
 }
 
 function alerta(d) {
@@ -126,41 +181,71 @@ function alerta(d) {
     L.marker([lat, lon]).addTo(mapa).bindPopup(pop).openPopup();
     mapa.setView([lat, lon], 16);
   }
-  iniciarSirena();
-  try {
-    if (document.hidden && Notification.permission === 'granted')
-      new Notification('ALERTA: ' + nombre, { body: lugar });
-  } catch (e) {}
+
+  if (sonidoActivo) {
+    iniciarSirena();
+    try {
+      if (document.hidden && Notification.permission === 'granted')
+        new Notification('ALERTA: ' + nombre, { body: lugar });
+    } catch (e) {}
+  }
 }
 
 function pitido() {
-  if (!ctx) return;
+  if (!ctx || !sonidoActivo) return;
   const o = ctx.createOscillator(), g = ctx.createGain();
   o.type = 'square'; o.frequency.value = 880; g.gain.value = 0.15;
   o.connect(g); g.connect(ctx.destination);
   o.start(); o.stop(ctx.currentTime + 0.25);
 }
+
 function iniciarSirena() {
-  clearInterval(sirena); pitido(); sirena = setInterval(pitido, 600);
+  clearInterval(sirena);
+  pitido();
+  sirena = setInterval(pitido, 600);
   if (navigator.vibrate) navigator.vibrate([300, 150, 300]);
 }
 
-$('a-silencio').onclick = () => { clearInterval(sirena); $('alerta').classList.remove('on'); };
-$('guardar').onclick = () => {
-  prefijo = $('prefijo').value.trim() || 'tuprefijo';
-  guardado('prefijo', prefijo);
-  conectar();
+$('a-silencio').onclick = () => {
+  clearInterval(sirena);
+  $('alerta').classList.remove('on');
 };
-$('activar').onclick = async () => {
-  ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
-  if (ctx.state === 'suspended') ctx.resume();
-  try { if ('Notification' in window) Notification.requestPermission(); } catch (e) {}
-  try { wake = await navigator.wakeLock.request('screen'); } catch (e) {}  // mantiene la pantalla encendida
-  $('activar').textContent = 'Sonido y avisos activados';
-};
-$('simular').onclick = () => alerta({ id: 'BTN-001', user: 'Juan Pérez', lat: 19.2826, lon: -99.6557, src: 'gps', site: 'Edificio A' });
 
-$('prefijo').value = prefijo;
+$('activar').onclick = async () => {
+  sonidoActivo = !sonidoActivo;
+  const btn = $('activar');
+
+  if (sonidoActivo) {
+    ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+    if (ctx.state === 'suspended') await ctx.resume();
+    try { if ('Notification' in window) await Notification.requestPermission(); } catch (e) {}
+    try { wake = await navigator.wakeLock.request('screen'); } catch (e) {}
+
+    btn.classList.add('activo');
+    btn.setAttribute('aria-pressed', 'true');
+    $('icono-sonido').innerHTML = ICONO_ON;
+    $('texto-sonido').textContent = 'Sonido activado';
+  } else {
+    clearInterval(sirena);
+    if (wake) { try { await wake.release(); wake = null; } catch (e) {} }
+
+    btn.classList.remove('activo');
+    btn.setAttribute('aria-pressed', 'false');
+    $('icono-sonido').innerHTML = ICONO_OFF;
+    $('texto-sonido').textContent = 'Sonido desactivado';
+  }
+};
+
+$('simular').onclick = () => alerta({
+  id: 'BTN-001',
+  user: 'Juan Pérez',
+  lat: 19.2826,
+  lon: -99.6557,
+  src: 'gps',
+  site: 'Edificio A'
+});
+
+actualizarEstadoRed();
 conectar();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 </script>
