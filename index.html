@@ -152,7 +152,7 @@ function conectar() {
 
 function alerta(d) {
   const u = USUARIOS[d.id] || {};
-  const nombre = u.nombre || d.user || 'Usuario sin registrar';
+  const nombre = d.user || u.nombre || 'Usuario sin registrar';
   const lat = Number(d.lat), lon = Number(d.lon);
   const coords = (d.src === 'gps' || d.src === 'ultima') && isFinite(lat) && isFinite(lon);
   const lugar = coords
